@@ -132,7 +132,7 @@ const isPrivateV4 = (ip: string) =>
 
 const subnet24 = (ip: string) => ip.split(".").slice(0, 3).join(".");
 
-export const unlockInterfacesToward = async (targets: string[], log: (m: string) => void, timeoutMs = 3500): Promise<boolean> => {
+export const unlockInterfacesToward = async (targets: string[], log: (m: string) => void, timeoutMs = 2000): Promise<boolean> => {
   const ips = Array.from(new Set(targets.filter(isPrivateV4)));
   if (!ips.length) return false;
   const wanted = new Set(ips.map(subnet24));
@@ -177,6 +177,70 @@ export const unlockInterfacesToward = async (targets: string[], log: (m: string)
       : `interfaccia verso ${ips.join(", ")} NON sbloccata (visti: ${Array.from(new Set(seen)).join(", ") || "nessuno"})`
   );
   return ok;
+};
+
+// --- Client di un hotspot iOS ---------------------------------------------------
+// Il dispositivo che fa hotspot annuncia l'IP della rete dati (es. 10.x), non quello
+// dell'hotspot. Se il client lo contatta lì, Safari sul lato hotspot sostituisce il
+// canale UDP funzionante con uno che esce dalla rete dati e la connessione cade.
+// Quindi, se siamo client di un hotspot iOS (172.20.10.0/28), riscriviamo gli IPv4
+// dell'altro fuori dalla nostra rete in 172.20.10.1 (il gateway = chi fa hotspot),
+// mantenendo la porta.
+const IOS_HOTSPOT = /^172\.20\.10\.(\d+)$/;
+const isIosHotspotClient = (ip: string) => {
+  const m = IOS_HOTSPOT.exec(ip);
+  return !!m && Number(m[1]) >= 2 && Number(m[1]) <= 14;
+};
+
+export const rewriteForHotspotClient = (remoteSdp: string, localIps: string[]) => {
+  if (!localIps.some(isIosHotspotClient)) return { sdp: remoteSdp, changed: [] as string[] };
+  const lines = remoteSdp.split(/\r?\n/);
+  const remote4 = lines
+    .filter((l) => l.startsWith("a=candidate"))
+    .map((l) => l.split(" ")[4])
+    .filter((a) => /^\d+\.\d+\.\d+\.\d+$/.test(a));
+  if (remote4.some((a) => IOS_HOTSPOT.test(a))) return { sdp: remoteSdp, changed: [] as string[] };
+  const changed: string[] = [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const l of lines) {
+    if (l.startsWith("a=candidate")) {
+      const parts = l.split(" ");
+      if (/^\d+\.\d+\.\d+\.\d+$/.test(parts[4] ?? "")) {
+        const key = `${parts[2]} ${parts[5]}`;
+        changed.push(`${parts[4]}:${parts[5]}`);
+        if (seen.has(key)) continue; // stesso protocollo+porta già riscritto
+        seen.add(key);
+        parts[4] = "172.20.10.1";
+        out.push(parts.join(" "));
+        continue;
+      }
+    }
+    out.push(l);
+  }
+  return { sdp: out.join("\r\n"), changed };
+};
+
+/** IPv4 locali visibili a WebRTC in questo momento (gathering rapido senza server). */
+const localIPv4s = async (timeoutMs = 1500): Promise<string[]> => {
+  const pc = new RTCPeerConnection({ iceServers: [] });
+  const ips = new Set<string>();
+  pc.createDataChannel("ip");
+  const done = new Promise<void>((resolve) => {
+    const t = setTimeout(resolve, timeoutMs);
+    pc.onicecandidate = (ev) => {
+      if (!ev.candidate) {
+        clearTimeout(t);
+        return resolve();
+      }
+      const a = ev.candidate.candidate.split(" ")[4] ?? "";
+      if (/^\d+\.\d+\.\d+\.\d+$/.test(a)) ips.add(a);
+    };
+  });
+  await pc.setLocalDescription(await pc.createOffer());
+  await done;
+  pc.close();
+  return Array.from(ips);
 };
 
 export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtcTransport => {
@@ -444,13 +508,21 @@ export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtc
         log("sblocco interfaccia fallito: " + (e?.message ?? e))
       );
 
+      let offerSdp = offer.sdp;
+      const myIps = await localIPv4s().catch(() => [] as string[]);
+      const rw = rewriteForHotspotClient(offerSdp, myIps);
+      if (rw.changed.length) {
+        offerSdp = rw.sdp;
+        log(`📶 sei client di un hotspot iOS: contatto l'altro su 172.20.10.1 invece di ${rw.changed.join(", ")}`);
+      }
+
       const pc = newPc();
       const link: Link = { peerId: offer.peerId, pc, channel: null, open: false, inbox: new Map() };
       links.set(offer.peerId, link);
       watchPc(link);
       pc.ondatachannel = (ev) => wireChannel(link, ev.channel);
 
-      await pc.setRemoteDescription({ type: "offer", sdp: offer.sdp });
+      await pc.setRemoteDescription({ type: "offer", sdp: offerSdp });
       await pc.setLocalDescription(await pc.createAnswer());
       await waitForIce(pc);
       const code = await encodeSignal({
@@ -479,10 +551,16 @@ export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtc
       links.set(answer.peerId, link);
       watchPc(link);
       wireChannel(link, (pc as any).__channel as RTCDataChannel);
-      await pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+      let answerSdp = answer.sdp;
+      const rw = rewriteForHotspotClient(answerSdp, ipv4s(pc.localDescription?.sdp));
+      if (rw.changed.length) {
+        answerSdp = rw.sdp;
+        log(`📶 sei client di un hotspot iOS: contatto l'altro su 172.20.10.1 invece di ${rw.changed.join(", ")}`);
+      }
+      await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
       log(`risposta ricevuta · ospite: ${fmtCands(summarizeCandidates(answer.sdp))}`);
       const warnH = sameNetworkWarning(pc.localDescription?.sdp, answer.sdp);
-      if (warnH) {
+      if (warnH && !rw.changed.length) {
         log(warnH);
         // Probabilmente questo dispositivo fa da hotspot: sblocca l'interfaccia verso l'ospite
         // e chiede un nuovo invito (che conterrà l'indirizzo dell'hotspot).
