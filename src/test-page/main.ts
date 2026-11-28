@@ -171,7 +171,12 @@ copyBtn("host-copy", () => hostCode);
 $("host-scan-btn").onclick = () =>
   scanInto("host", async (code) => {
     try {
-      await transport.completeInvite(code);
+      const { needsNewInvite } = await transport.completeInvite(code);
+      if (needsNewInvite) {
+        log("🔁 Rete dell'hotspot sbloccata: genero un NUOVO invito. Sull'altro iPad: Indietro → Unisciti e scansiona di nuovo.");
+        $("btn-host").click();
+        return;
+      }
       log("risposta accettata, connessione in corso…");
     } catch (e: any) {
       log("ERRORE: " + e.message);

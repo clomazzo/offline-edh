@@ -55,7 +55,8 @@ export type QrWebRtcTransport = SyncTransport & {
   /** GUEST: legge il codice d'invito e restituisce il codice di risposta (da mostrare come QR). */
   acceptInvite(offerCode: string): Promise<string>;
   /** HOST: legge il codice di risposta e completa la connessione. */
-  completeInvite(answerCode: string): Promise<void>;
+  /** Se ritorna needsNewInvite=true, l'interfaccia giusta è stata sbloccata: serve un nuovo invito. */
+  completeInvite(answerCode: string): Promise<{ needsNewInvite: boolean }>;
   cancelInvite(inviteId: string): void;
   diagnostics(): Promise<ConnectionDiagnostics[]>;
 };
@@ -131,9 +132,9 @@ const isPrivateV4 = (ip: string) =>
 
 const subnet24 = (ip: string) => ip.split(".").slice(0, 3).join(".");
 
-export const unlockInterfacesToward = async (targets: string[], log: (m: string) => void, timeoutMs = 3500) => {
+export const unlockInterfacesToward = async (targets: string[], log: (m: string) => void, timeoutMs = 3500): Promise<boolean> => {
   const ips = Array.from(new Set(targets.filter(isPrivateV4)));
-  if (!ips.length) return;
+  if (!ips.length) return false;
   const wanted = new Set(ips.map(subnet24));
   let pc: RTCPeerConnection;
   try {
@@ -148,7 +149,7 @@ export const unlockInterfacesToward = async (targets: string[], log: (m: string)
     });
   } catch (e: any) {
     log("sblocco interfaccia non disponibile: " + e.message);
-    return;
+    return false;
   }
   const seen: string[] = [];
   const done = new Promise<boolean>((resolve) => {
@@ -175,6 +176,7 @@ export const unlockInterfacesToward = async (targets: string[], log: (m: string)
       ? `interfaccia verso ${ips.join(", ")} disponibile ✓`
       : `interfaccia verso ${ips.join(", ")} NON sbloccata (visti: ${Array.from(new Set(seen)).join(", ") || "nessuno"})`
   );
+  return ok;
 };
 
 export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtcTransport => {
@@ -411,8 +413,15 @@ export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtc
       const warnH = sameNetworkWarning(pc.localDescription?.sdp, answer.sdp);
       if (warnH) {
         log(warnH);
-        log("💡 Se QUESTO iPad fa da hotspot: torna indietro e tocca «Unisciti» (l'altro iPad tocca «Ospita»).");
+        // Probabilmente questo dispositivo fa da hotspot: sblocca l'interfaccia verso l'ospite
+        // e chiede un nuovo invito (che conterrà l'indirizzo dell'hotspot).
+        const unlocked = await unlockInterfacesToward(ipv4s(answer.sdp), log).catch(() => false);
+        if (unlocked) {
+          closeLink(answer.peerId);
+          return { needsNewInvite: true };
+        }
       }
+      return { needsNewInvite: false };
     },
 
     cancelInvite(inviteId) {
