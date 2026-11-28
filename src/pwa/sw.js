@@ -5,7 +5,14 @@ const CACHE = "offline-edh-" + VERSION;
 const ASSETS = __ASSETS__;
 
 self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+  // cache: "reload" -> scarica sempre dalla rete, ignorando la cache HTTP del browser
+  // (altrimenti una versione nuova del SW potrebbe salvare file vecchi)
+  e.waitUntil(
+    caches
+      .open(CACHE)
+      .then((c) => c.addAll(ASSETS.map((u) => new Request(u, { cache: "reload" }))))
+      .then(() => self.skipWaiting())
+  );
 });
 
 self.addEventListener("activate", (e) => {

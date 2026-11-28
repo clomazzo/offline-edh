@@ -325,7 +325,15 @@ if ("serviceWorker" in navigator && isSecureContext) {
     location.reload();
   });
   navigator.serviceWorker
-    .register("./sw.js")
+    .register("./sw.js", { updateViaCache: "none" })
+    .then((reg) => {
+      // controlla subito se c'è una versione nuova (e quando l'app torna in primo piano)
+      reg.update().catch(() => {});
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") reg.update().catch(() => {});
+      });
+      return reg;
+    })
     .then(() => navigator.serviceWorker.ready)
     .then(() => {
       pwaEl.textContent = standalone

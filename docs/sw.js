@@ -1,11 +1,18 @@
 // Service worker: salva tutta l'app in cache alla prima apertura,
 // poi la serve dalla cache (funziona senza internet).
-const VERSION = "683810759d";
+const VERSION = "707eeeb944";
 const CACHE = "offline-edh-" + VERSION;
 const ASSETS = ["./","./index.html","./manifest.webmanifest","./apple-touch-icon.png","./icon-192.png","./icon-512.png","./icon-maskable-512.png"];
 
 self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+  // cache: "reload" -> scarica sempre dalla rete, ignorando la cache HTTP del browser
+  // (altrimenti una versione nuova del SW potrebbe salvare file vecchi)
+  e.waitUntil(
+    caches
+      .open(CACHE)
+      .then((c) => c.addAll(ASSETS.map((u) => new Request(u, { cache: "reload" }))))
+      .then(() => self.skipWaiting())
+  );
 });
 
 self.addEventListener("activate", (e) => {
