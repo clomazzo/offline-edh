@@ -1,6 +1,6 @@
 // Service worker: salva tutta l'app in cache alla prima apertura,
 // poi la serve dalla cache (funziona senza internet).
-const VERSION = "f404d637a7";
+const VERSION = "b33ec027d3";
 const CACHE = "offline-edh-" + VERSION;
 const ASSETS = ["./","./index.html","./manifest.webmanifest","./apple-touch-icon.png","./icon-192.png","./icon-512.png","./icon-maskable-512.png"];
 

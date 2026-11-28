@@ -80,6 +80,22 @@ const randomId = (len = 10) => {
 const fmtCands = (s: CandidateSummary) =>
   `IP reali ${s.host}, mDNS ${s.mdns}${s.sample.length ? " [" + s.sample.map((x) => x.split(" ")[1]).join(", ") + "]" : ""}`;
 
+const ipv4s = (sdp: string | undefined) =>
+  (sdp ?? "")
+    .split(/\r?\n/)
+    .filter((l) => l.startsWith("a=candidate"))
+    .map((l) => l.split(" ")[4])
+    .filter((a) => /^\d+\.\d+\.\d+\.\d+$/.test(a));
+
+/** Avviso se gli IPv4 locali e remoti non sembrano sulla stessa rete (/24). */
+const sameNetworkWarning = (localSdp?: string, remoteSdp?: string) => {
+  const l = ipv4s(localSdp), r = ipv4s(remoteSdp);
+  if (!l.length || !r.length) return null;
+  const net = (a: string) => a.split(".").slice(0, 3).join(".");
+  if (l.some((a) => r.some((b) => net(a) === net(b)))) return null;
+  return `⚠️ RETI DIVERSE: tu ${l.join(", ")} · l'altro ${r.join(", ")}. Collegate entrambi allo stesso Wi‑Fi/hotspot e spegnete i dati cellulare.`;
+};
+
 const summarizeCandidates = (sdp: string | undefined): CandidateSummary => {
   const s: CandidateSummary = { host: 0, mdns: 0, srflx: 0, relay: 0, sample: [] };
   if (!sdp) return s;
@@ -303,6 +319,8 @@ export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtc
         sdp: slimSdp(pc.localDescription!.sdp),
       });
       log(`invito ricevuto · host: ${fmtCands(summarizeCandidates(offer.sdp))}`);
+      const warnG = sameNetworkWarning(pc.localDescription?.sdp, offer.sdp);
+      if (warnG) log(warnG);
       log(`risposta per ${offer.peerId} pronta (${code.length} caratteri) · ${fmtCands(summarizeCandidates(pc.localDescription!.sdp))}`);
       return code;
     },
@@ -321,6 +339,8 @@ export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtc
       wireChannel(link, (pc as any).__channel as RTCDataChannel);
       await pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
       log(`risposta ricevuta · ospite: ${fmtCands(summarizeCandidates(answer.sdp))}`);
+      const warnH = sameNetworkWarning(pc.localDescription?.sdp, answer.sdp);
+      if (warnH) log(warnH);
     },
 
     cancelInvite(inviteId) {
