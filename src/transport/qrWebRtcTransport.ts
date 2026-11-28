@@ -258,17 +258,88 @@ export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtc
     ch.onmessage = (ev) => handleFrame(link, typeof ev.data === "string" ? ev.data : "");
   };
 
+  // Telemetria ICE: coppia di candidati in uso e traffico, ogni 2 s finché la connessione vive.
+  const pairSnapshot = async (pc: RTCPeerConnection) => {
+    const stats = await pc.getStats();
+    const byId = new Map<string, any>();
+    stats.forEach((r: any) => byId.set(r.id, r));
+    let transport: any;
+    stats.forEach((r: any) => r.type === "transport" && (transport = r));
+    let pair: any = transport?.selectedCandidatePairId ? byId.get(transport.selectedCandidatePairId) : undefined;
+    if (!pair) stats.forEach((r: any) => { if (r.type === "candidate-pair" && (r.nominated || r.selected) && !pair) pair = r; });
+    const pairs: any[] = [];
+    stats.forEach((r: any) => r.type === "candidate-pair" && pairs.push(r));
+    const fmt = (c: any) => (c ? `${c.address ?? c.ip}:${c.port} ${c.candidateType}` : "?");
+    return {
+      selected: pair
+        ? `${fmt(byId.get(pair.localCandidateId))} ⇄ ${fmt(byId.get(pair.remoteCandidateId))} [${pair.state}${pair.nominated ? ", nominata" : ""}]`
+        : "nessuna",
+      sent: pair?.bytesSent ?? 0,
+      recv: pair?.bytesReceived ?? 0,
+      reqSent: pair?.requestsSent ?? 0,
+      respRecv: pair?.responsesReceived ?? 0,
+      reqRecv: pair?.requestsReceived ?? 0,
+      respSent: pair?.responsesSent ?? 0,
+      allPairs: pairs
+        .map((p) => `${fmt(byId.get(p.localCandidateId))}⇄${fmt(byId.get(p.remoteCandidateId))} ${p.state} req↑${p.requestsSent ?? 0} resp↓${p.responsesReceived ?? 0} req↓${p.requestsReceived ?? 0} resp↑${p.responsesSent ?? 0}`)
+        .join(" | "),
+      role: transport?.iceRole ?? "?",
+    };
+  };
+
   const watchPc = (link: Link) => {
-    link.pc.oniceconnectionstatechange = () => {
+    let timer: ReturnType<typeof setInterval> | null = null;
+    let last = { sent: 0, recv: 0, reqSent: 0, respRecv: 0, reqRecv: 0, respSent: 0 };
+    const tickStats = async () => {
+      try {
+        const s = await pairSnapshot(link.pc);
+        log(
+          `  📊 ${link.pc.iceConnectionState} · ${s.selected} · dati ↑${s.sent - last.sent}B ↓${s.recv - last.recv}B · ` +
+            `STUN: richieste↑${s.reqSent - last.reqSent} risposte↓${s.respRecv - last.respRecv} richieste↓${s.reqRecv - last.reqRecv} risposte↑${s.respSent - last.respSent}`
+        );
+        last = s;
+      } catch {
+        /* getStats non disponibile */
+      }
+    };
+    const stopTimer = () => {
+      if (timer) clearInterval(timer);
+      timer = null;
+    };
+    link.pc.oniceconnectionstatechange = async () => {
       const s = link.pc.iceConnectionState;
       log(`ICE ${link.peerId}: ${s}`);
+      if (s === "connected" && !timer) {
+        try {
+          const snap = await pairSnapshot(link.pc);
+          log(`  ruolo ICE: ${snap.role} · coppia: ${snap.selected}`);
+        } catch {
+          /* ignore */
+        }
+        timer = setInterval(tickStats, 2000);
+      }
+      if (s === "disconnected" || s === "failed") {
+        try {
+          const snap = await pairSnapshot(link.pc);
+          log(`  tutte le coppie: ${snap.allPairs || "nessuna"}`);
+        } catch {
+          /* ignore */
+        }
+      }
       if (s === "failed") {
         log(`  locali: ${fmtCands(summarizeCandidates(link.pc.localDescription?.sdp))}`);
         log(`  remoti: ${fmtCands(summarizeCandidates(link.pc.remoteDescription?.sdp))}`);
       }
-      if (s === "failed" || s === "closed") closeLink(link.peerId);
+      if (s === "failed" || s === "closed") {
+        stopTimer();
+        closeLink(link.peerId);
+      }
     };
+    link.pc.addEventListener("connectionstatechange", () => {
+      if (link.pc.connectionState === "closed") stopTimer();
+    });
   };
+
 
   const sendRaw = (link: Link, message: SyncEnvelope) => {
     if (!link.open || !link.channel || link.channel.readyState !== "open") return;

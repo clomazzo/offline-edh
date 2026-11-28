@@ -316,6 +316,15 @@ const refreshDiag = async () => {
     : "nessuna connessione";
 };
 $("btn-diag").onclick = refreshDiag;
+$("btn-copy-log").onclick = async () => {
+  const header = `versione ${document.querySelector(".ver")?.textContent} · id ${myId} · ${navigator.userAgent}\n`;
+  try {
+    await navigator.clipboard.writeText(header + logEl.textContent);
+    log("log copiato");
+  } catch {
+    log("copia non permessa: seleziona il testo a mano");
+  }
+};
 
 $("env").textContent =
   `online: ${navigator.onLine ? "sì" : "no"} · contesto sicuro: ${isSecureContext ? "sì" : "no"} · ` +
