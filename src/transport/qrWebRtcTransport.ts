@@ -55,8 +55,7 @@ export type QrWebRtcTransport = SyncTransport & {
   /** GUEST: legge il codice d'invito e restituisce il codice di risposta (da mostrare come QR). */
   acceptInvite(offerCode: string): Promise<string>;
   /** HOST: legge il codice di risposta e completa la connessione. */
-  /** Se ritorna needsNewInvite=true, l'interfaccia giusta è stata sbloccata: serve un nuovo invito. */
-  completeInvite(answerCode: string): Promise<{ needsNewInvite: boolean }>;
+  completeInvite(answerCode: string): Promise<void>;
   cancelInvite(inviteId: string): void;
   diagnostics(): Promise<ConnectionDiagnostics[]>;
 };
@@ -113,70 +112,6 @@ const summarizeCandidates = (sdp: string | undefined): CandidateSummary => {
     if (s.sample.length < 4) s.sample.push(`${parts[2]?.toLowerCase()} ${addr}:${parts[5]} ${type}`);
   }
   return s;
-};
-
-// --- Sblocco dell'interfaccia hotspot su Safari ---------------------------------
-// WebKit (LibWebRTCNetworkManager::networksChanged) passa a WebRTC solo:
-//   1. l'interfaccia della rotta predefinita (sull'iPad che fa hotspot: la rete dati)
-//   2. le interfacce "usate" dalla pagina: una connessione TCP WebRTC andata a buon
-//      fine segnala la sua interfaccia (NetworkRTCTCPSocketCocoa -> SignalUsedInterface).
-// L'interfaccia dell'hotspot (bridge, 172.20.10.1) non è mai la rotta predefinita,
-// quindi la "sblocchiamo" aprendo una connessione TCP verso l'altro dispositivo:
-// lo usiamo come finto server TURN su una porta TCP che gli iPad tengono aperta
-// (62078, sincronizzazione Wi‑Fi). Il TURN fallisce, ma l'interfaccia resta abilitata
-// per tutta la vita della pagina.
-const PROBE_PORTS = [62078];
-
-const isPrivateV4 = (ip: string) =>
-  /^10\./.test(ip) || /^192\.168\./.test(ip) || /^172\.(1[6-9]|2\d|3[01])\./.test(ip);
-
-const subnet24 = (ip: string) => ip.split(".").slice(0, 3).join(".");
-
-export const unlockInterfacesToward = async (targets: string[], log: (m: string) => void, timeoutMs = 2000): Promise<boolean> => {
-  const ips = Array.from(new Set(targets.filter(isPrivateV4)));
-  if (!ips.length) return false;
-  const wanted = new Set(ips.map(subnet24));
-  let pc: RTCPeerConnection;
-  try {
-    pc = new RTCPeerConnection({
-      iceServers: [
-        {
-          urls: ips.flatMap((ip) => PROBE_PORTS.map((p) => `turn:${ip}:${p}?transport=tcp`)),
-          username: "probe",
-          credential: "probe",
-        },
-      ],
-    });
-  } catch (e: any) {
-    log("sblocco interfaccia non disponibile: " + e.message);
-    return false;
-  }
-  const seen: string[] = [];
-  const done = new Promise<boolean>((resolve) => {
-    const t = setTimeout(() => resolve(false), timeoutMs);
-    pc.onicecandidate = (ev) => {
-      const c = ev.candidate?.candidate;
-      if (!c) return;
-      const addr = c.split(" ")[4] ?? "";
-      if (/^\d+\.\d+\.\d+\.\d+$/.test(addr)) {
-        seen.push(addr);
-        if (wanted.has(subnet24(addr))) {
-          clearTimeout(t);
-          resolve(true);
-        }
-      }
-    };
-  });
-  pc.createDataChannel("probe");
-  await pc.setLocalDescription(await pc.createOffer());
-  const ok = await done;
-  pc.close();
-  log(
-    ok
-      ? `interfaccia verso ${ips.join(", ")} disponibile ✓`
-      : `interfaccia verso ${ips.join(", ")} NON sbloccata (visti: ${Array.from(new Set(seen)).join(", ") || "nessuno"})`
-  );
-  return ok;
 };
 
 // --- Client di un hotspot iOS ---------------------------------------------------
@@ -502,12 +437,6 @@ export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtc
       if (offer.peerId === me) throw new Error("Hai scansionato il tuo stesso invito");
       closeLink(offer.peerId);
 
-      // Se l'altro è su una rete locale, assicuriamoci che Safari ci dia l'interfaccia giusta
-      // (necessario quando QUESTO dispositivo è quello che fa da hotspot).
-      await unlockInterfacesToward(ipv4s(offer.sdp), log).catch((e) =>
-        log("sblocco interfaccia fallito: " + (e?.message ?? e))
-      );
-
       let offerSdp = offer.sdp;
       const myIps = await localIPv4s().catch(() => [] as string[]);
       const rw = rewriteForHotspotClient(offerSdp, myIps);
@@ -534,7 +463,8 @@ export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtc
       });
       log(`invito ricevuto · host: ${fmtCands(summarizeCandidates(offer.sdp))}`);
       const warnG = sameNetworkWarning(pc.localDescription?.sdp, offer.sdp);
-      if (warnG) log(warnG);
+      if (warnG && !ipv4s(offer.sdp).some(isIosHotspotClient)) log(warnG);
+      else if (warnG) log("📶 l'altro è collegato al tuo hotspot");
       log(`risposta per ${offer.peerId} pronta (${code.length} caratteri) · ${fmtCands(summarizeCandidates(pc.localDescription!.sdp))}`);
       return code;
     },
@@ -561,16 +491,9 @@ export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtc
       log(`risposta ricevuta · ospite: ${fmtCands(summarizeCandidates(answer.sdp))}`);
       const warnH = sameNetworkWarning(pc.localDescription?.sdp, answer.sdp);
       if (warnH && !rw.changed.length) {
-        log(warnH);
-        // Probabilmente questo dispositivo fa da hotspot: sblocca l'interfaccia verso l'ospite
-        // e chiede un nuovo invito (che conterrà l'indirizzo dell'hotspot).
-        const unlocked = await unlockInterfacesToward(ipv4s(answer.sdp), log).catch(() => false);
-        if (unlocked) {
-          closeLink(answer.peerId);
-          return { needsNewInvite: true };
-        }
+        if (ipv4s(answer.sdp).some(isIosHotspotClient)) log("📶 l'altro è collegato al tuo hotspot");
+        else log(warnH);
       }
-      return { needsNewInvite: false };
     },
 
     cancelInvite(inviteId) {

@@ -178,12 +178,7 @@ copyBtn("host-copy", () => hostCode);
 $("host-scan-btn").onclick = () =>
   scanInto("host", async (code) => {
     try {
-      const { needsNewInvite } = await transport.completeInvite(code);
-      if (needsNewInvite) {
-        log("🔁 Rete dell'hotspot sbloccata: genero un NUOVO invito. Sull'altro iPad: Indietro → Unisciti e scansiona di nuovo.");
-        $("btn-host").click();
-        return;
-      }
+      await transport.completeInvite(code);
       log("risposta accettata, connessione in corso…");
     } catch (e: any) {
       log("ERRORE: " + e.message);
@@ -230,9 +225,12 @@ const addChat = (who: string, text: string) => {
 
 transport.onConnectionOpen!((peer) => {
   stopScan?.();
-  // NON spegnere la camera: quando la pagina smette di catturare, Safari può
-  // riattivare il filtro sugli indirizzi ICE e la connessione cade dopo pochi secondi.
-  updateCamStatus();
+  // La camera serve solo durante lo scambio (Safari espone gli IP reali mentre cattura):
+  // a connessione aperta si spegne.
+  setTimeout(() => {
+    releaseCam();
+    log("camera spenta (non serve più)");
+  }, 1500);
   show("game");
   $("peer").textContent = peer;
   log("CONNESSO a " + peer);
@@ -295,10 +293,6 @@ $("btn-big").onclick = () => {
   log("inviati 300 KB (simula uno snapshot del tavolo)");
 };
 $("btn-new").onclick = () => show("home");
-$("btn-cam-off").onclick = () => {
-  releaseCam();
-  log("camera spenta a mano (test): se la connessione cade entro ~10 s, la causa è questa");
-};
 
 const refreshDiag = async () => {
   const d = await transport.diagnostics();
