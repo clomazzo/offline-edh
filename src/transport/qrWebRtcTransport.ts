@@ -77,6 +77,9 @@ const randomId = (len = 10) => {
   return Array.from(a, (b) => "abcdefghijkmnpqrstuvwxyz23456789"[b % 32]).join("");
 };
 
+const fmtCands = (s: CandidateSummary) =>
+  `IP reali ${s.host}, mDNS ${s.mdns}${s.sample.length ? " [" + s.sample.map((x) => x.split(" ")[1]).join(", ") + "]" : ""}`;
+
 const summarizeCandidates = (sdp: string | undefined): CandidateSummary => {
   const s: CandidateSummary = { host: 0, mdns: 0, srflx: 0, relay: 0, sample: [] };
   if (!sdp) return s;
@@ -178,6 +181,10 @@ export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtc
     link.pc.oniceconnectionstatechange = () => {
       const s = link.pc.iceConnectionState;
       log(`ICE ${link.peerId}: ${s}`);
+      if (s === "failed") {
+        log(`  locali: ${fmtCands(summarizeCandidates(link.pc.localDescription?.sdp))}`);
+        log(`  remoti: ${fmtCands(summarizeCandidates(link.pc.remoteDescription?.sdp))}`);
+      }
       if (s === "failed" || s === "closed") closeLink(link.peerId);
     };
   };
@@ -268,7 +275,7 @@ export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtc
         inviteId,
         sdp: slimSdp(pc.localDescription!.sdp),
       });
-      log(`invito ${inviteId} creato (${code.length} caratteri)`);
+      log(`invito ${inviteId} creato (${code.length} caratteri) · ${fmtCands(summarizeCandidates(pc.localDescription!.sdp))}`);
       return { inviteId, code };
     },
 
@@ -295,7 +302,8 @@ export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtc
         inviteId: offer.inviteId,
         sdp: slimSdp(pc.localDescription!.sdp),
       });
-      log(`risposta per ${offer.peerId} pronta (${code.length} caratteri)`);
+      log(`invito ricevuto · host: ${fmtCands(summarizeCandidates(offer.sdp))}`);
+      log(`risposta per ${offer.peerId} pronta (${code.length} caratteri) · ${fmtCands(summarizeCandidates(pc.localDescription!.sdp))}`);
       return code;
     },
 
@@ -312,6 +320,7 @@ export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtc
       watchPc(link);
       wireChannel(link, (pc as any).__channel as RTCDataChannel);
       await pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+      log(`risposta ricevuta · ospite: ${fmtCands(summarizeCandidates(answer.sdp))}`);
     },
 
     cancelInvite(inviteId) {

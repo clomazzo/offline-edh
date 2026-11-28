@@ -37,6 +37,22 @@ const renderQr = (target: HTMLElement, text: string) => {
 // ---------- scanner (camera live, foto, incolla) ----------
 let stopScan: (() => void) | null = null;
 
+// Camera condivisa. Su iOS Safari, finché la pagina sta usando la camera,
+// WebRTC usa gli IP locali reali invece dei nomi mDNS ".local" (che su un
+// hotspot spesso non si risolvono). Per questo la accendiamo PRIMA di
+// generare invito/risposta e la teniamo accesa fino alla connessione.
+let camStream: MediaStream | null = null;
+const acquireCam = async () => {
+  if (camStream?.getTracks().some((t) => t.readyState === "live")) return camStream;
+  camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+  log("camera attiva");
+  return camStream;
+};
+const releaseCam = () => {
+  camStream?.getTracks().forEach((t) => t.stop());
+  camStream = null;
+};
+
 const decodeImageData = (img: ImageData) =>
   jsQR(img.data, img.width, img.height, { inversionAttempts: "dontInvert" })?.data ?? null;
 
@@ -57,7 +73,6 @@ const scanInto = (prefix: string, onCode: (code: string) => void) => {
   const pasteBtn = box.querySelector("details button") as HTMLButtonElement;
   const canvas = document.createElement("canvas");
   const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
-  let stream: MediaStream | null = null;
   let raf = 0;
   let done = false;
 
@@ -69,7 +84,8 @@ const scanInto = (prefix: string, onCode: (code: string) => void) => {
   };
   const cleanup = () => {
     cancelAnimationFrame(raf);
-    stream?.getTracks().forEach((t) => t.stop());
+    // la camera NON si spegne qui: serve accesa durante la negoziazione
+    video.srcObject = null;
     box.innerHTML = "";
     stopScan = null;
   };
@@ -88,16 +104,14 @@ const scanInto = (prefix: string, onCode: (code: string) => void) => {
     raf = requestAnimationFrame(tick);
   };
 
-  if (navigator.mediaDevices?.getUserMedia) {
-    navigator.mediaDevices
-      .getUserMedia({ video: { facingMode: "environment" }, audio: false })
+  if ("mediaDevices" in navigator) {
+    acquireCam()
       .then((s) => {
-        stream = s;
         video.srcObject = s;
         return video.play();
       })
       .then(() => {
-        log("camera attiva, inquadra il QR");
+        log("inquadra il QR");
         tick();
       })
       .catch((e) => {
@@ -141,6 +155,11 @@ $("btn-host").onclick = async () => {
   show("host");
   $("host-qr").textContent = "Preparo l'invito…";
   try {
+    await acquireCam();
+  } catch (e: any) {
+    log("camera non concessa (" + e.name + "): la connessione potrebbe non riuscire");
+  }
+  try {
     const { code } = await transport.createInvite();
     hostCode = code;
     renderQr($("host-qr"), code);
@@ -158,18 +177,7 @@ $("host-scan-btn").onclick = () =>
       log("ERRORE: " + e.message);
     }
   });
-$("host-camfirst").onclick = async () => {
-  // Su iOS, con il permesso camera concesso, Safari espone gli IP locali reali
-  // invece degli indirizzi mDNS .local: può rendere la connessione più affidabile.
-  try {
-    const s = await navigator.mediaDevices.getUserMedia({ video: true });
-    s.getTracks().forEach((t) => t.stop());
-    log("permesso camera ok, rigenero l'invito");
-    $("btn-host").click();
-  } catch (e: any) {
-    log("permesso camera negato: " + e.name);
-  }
-};
+$("host-camfirst").onclick = () => $("btn-host").click();
 
 // ---------- GUEST ----------
 let guestCode = "";
@@ -194,6 +202,7 @@ document.querySelectorAll<HTMLButtonElement>(".back").forEach(
   (b) =>
     (b.onclick = () => {
       stopScan?.();
+      releaseCam();
       show("home");
     })
 );
@@ -209,6 +218,7 @@ const addChat = (who: string, text: string) => {
 
 transport.onConnectionOpen!((peer) => {
   stopScan?.();
+  releaseCam();
   show("game");
   $("peer").textContent = peer;
   log("CONNESSO a " + peer);
