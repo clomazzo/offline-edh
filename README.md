@@ -14,6 +14,9 @@ Integrazione in Maginet: in `src/sync/react/peerStore.ts` sostituire `createPeer
 
 ## App nativa iOS (Multipeer Connectivity) — funziona anche in aereo
 
+👉 **Installazione gratuita su tutti i dispositivi (Xcode o SideStore): vedi [INSTALLAZIONE.md](INSTALLAZIONE.md).**
+Per creare il file `.ipa` da dare agli altri: `./scripts/build-ipa.sh` (su Mac).
+
 Cartelle: `ios/` (progetto Xcode generato da Capacitor 8), plugin Swift in `ios/App/App/MultipeerPlugin.swift`,
 transport JS in `src/transport/multipeerTransport.ts`, pagina di test in `src/native-page/` → `native-dist/`.
 
