@@ -1,0 +1,314 @@
+import qrcode from "qrcode-generator";
+import jsQR from "jsqr";
+import { createQrWebRtcTransport } from "../transport/qrWebRtcTransport";
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+
+const logEl = $("log");
+const log = (msg: string) => {
+  const line = `${new Date().toLocaleTimeString()}  ${msg}`;
+  logEl.textContent = line + "\n" + logEl.textContent;
+  console.log(msg);
+};
+
+const transport = createQrWebRtcTransport({ log, onError: (e) => log("ERRORE: " + e.message) });
+const myId = (sessionStorage.getItem("edh-peer") ?? Math.random().toString(36).slice(2, 10)).slice(0, 10);
+sessionStorage.setItem("edh-peer", myId);
+await transport.start(myId);
+$("me").textContent = myId;
+
+// ---------- schermate ----------
+const screens = ["home", "host", "guest", "game"] as const;
+type Screen = (typeof screens)[number];
+const show = (s: Screen) => screens.forEach((id) => ($("screen-" + id).hidden = id !== s));
+
+// ---------- QR ----------
+const renderQr = (target: HTMLElement, text: string) => {
+  const qr = qrcode(0, "L");
+  qr.addData(text, "Byte");
+  qr.make();
+  target.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
+  const info = document.createElement("div");
+  info.className = "muted";
+  info.textContent = `${text.length} caratteri · QR versione ${(qr.getModuleCount() - 17) / 4}`;
+  target.appendChild(info);
+};
+
+// ---------- scanner (camera live, foto, incolla) ----------
+let stopScan: (() => void) | null = null;
+
+const decodeImageData = (img: ImageData) =>
+  jsQR(img.data, img.width, img.height, { inversionAttempts: "dontInvert" })?.data ?? null;
+
+const scanInto = (prefix: string, onCode: (code: string) => void) => {
+  const box = $(prefix + "-scan");
+  box.innerHTML = `
+    <video playsinline muted class="cam"></video>
+    <div class="row">
+      <label class="btn secondary">📷 Scatta foto del QR<input type="file" accept="image/*" capture="environment" hidden></label>
+    </div>
+    <details><summary>Oppure incolla il codice</summary>
+      <textarea rows="3" placeholder="EDH1...."></textarea>
+      <button class="btn secondary">Usa codice incollato</button>
+    </details>`;
+  const video = box.querySelector("video")!;
+  const file = box.querySelector("input")!;
+  const ta = box.querySelector("textarea")!;
+  const pasteBtn = box.querySelector("details button") as HTMLButtonElement;
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
+  let stream: MediaStream | null = null;
+  let raf = 0;
+  let done = false;
+
+  const finish = (code: string) => {
+    if (done) return;
+    done = true;
+    cleanup();
+    onCode(code.trim());
+  };
+  const cleanup = () => {
+    cancelAnimationFrame(raf);
+    stream?.getTracks().forEach((t) => t.stop());
+    box.innerHTML = "";
+    stopScan = null;
+  };
+  stopScan = cleanup;
+
+  const tick = () => {
+    if (done) return;
+    if (video.readyState >= 2 && video.videoWidth) {
+      const scale = Math.min(1, 720 / video.videoWidth);
+      canvas.width = video.videoWidth * scale;
+      canvas.height = video.videoHeight * scale;
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const code = decodeImageData(ctx.getImageData(0, 0, canvas.width, canvas.height));
+      if (code) return finish(code);
+    }
+    raf = requestAnimationFrame(tick);
+  };
+
+  if (navigator.mediaDevices?.getUserMedia) {
+    navigator.mediaDevices
+      .getUserMedia({ video: { facingMode: "environment" }, audio: false })
+      .then((s) => {
+        stream = s;
+        video.srcObject = s;
+        return video.play();
+      })
+      .then(() => {
+        log("camera attiva, inquadra il QR");
+        tick();
+      })
+      .catch((e) => {
+        log("camera non disponibile (" + e.name + "): usa 'Scatta foto' o incolla");
+        video.remove();
+      });
+  } else {
+    log("getUserMedia non disponibile (serve HTTPS): usa 'Scatta foto' o incolla");
+    video.remove();
+  }
+
+  file.onchange = async () => {
+    const f = file.files?.[0];
+    if (!f) return;
+    const bmp = await createImageBitmap(f);
+    const scale = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+    canvas.width = bmp.width * scale;
+    canvas.height = bmp.height * scale;
+    ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+    const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const code = jsQR(img.data, img.width, img.height, { inversionAttempts: "attemptBoth" })?.data;
+    if (code) finish(code);
+    else log("QR non trovato nella foto, riprova più vicino e dritto");
+  };
+  pasteBtn.onclick = () => ta.value.trim() && finish(ta.value);
+};
+
+const copyBtn = (id: string, getText: () => string) =>
+  ($(id).onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(getText());
+      log("codice copiato");
+    } catch {
+      log("copia non permessa dal browser");
+    }
+  });
+
+// ---------- HOST ----------
+let hostCode = "";
+$("btn-host").onclick = async () => {
+  show("host");
+  $("host-qr").textContent = "Preparo l'invito…";
+  try {
+    const { code } = await transport.createInvite();
+    hostCode = code;
+    renderQr($("host-qr"), code);
+  } catch (e: any) {
+    log("ERRORE invito: " + e.message);
+  }
+};
+copyBtn("host-copy", () => hostCode);
+$("host-scan-btn").onclick = () =>
+  scanInto("host", async (code) => {
+    try {
+      await transport.completeInvite(code);
+      log("risposta accettata, connessione in corso…");
+    } catch (e: any) {
+      log("ERRORE: " + e.message);
+    }
+  });
+$("host-camfirst").onclick = async () => {
+  // Su iOS, con il permesso camera concesso, Safari espone gli IP locali reali
+  // invece degli indirizzi mDNS .local: può rendere la connessione più affidabile.
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ video: true });
+    s.getTracks().forEach((t) => t.stop());
+    log("permesso camera ok, rigenero l'invito");
+    $("btn-host").click();
+  } catch (e: any) {
+    log("permesso camera negato: " + e.name);
+  }
+};
+
+// ---------- GUEST ----------
+let guestCode = "";
+$("btn-guest").onclick = () => {
+  show("guest");
+  $("guest-qr").innerHTML = "";
+  scanInto("guest", async (code) => {
+    $("guest-qr").textContent = "Preparo la risposta…";
+    try {
+      guestCode = await transport.acceptInvite(code);
+      renderQr($("guest-qr"), guestCode);
+      $("guest-step2").hidden = false;
+    } catch (e: any) {
+      $("guest-qr").textContent = "";
+      log("ERRORE: " + e.message);
+    }
+  });
+};
+copyBtn("guest-copy", () => guestCode);
+
+document.querySelectorAll<HTMLButtonElement>(".back").forEach(
+  (b) =>
+    (b.onclick = () => {
+      stopScan?.();
+      show("home");
+    })
+);
+
+// ---------- partita di prova ----------
+const chat = $("chat");
+const addChat = (who: string, text: string) => {
+  const d = document.createElement("div");
+  d.textContent = `${who}: ${text}`;
+  chat.appendChild(d);
+  chat.scrollTop = chat.scrollHeight;
+};
+
+transport.onConnectionOpen!((peer) => {
+  stopScan?.();
+  show("game");
+  $("peer").textContent = peer;
+  log("CONNESSO a " + peer);
+  refreshDiag();
+});
+transport.onConnectionClose!((peer) => {
+  log("disconnesso da " + peer);
+  $("peer").textContent = "—";
+  refreshDiag();
+});
+
+let pingN = 0;
+const pings = new Map<number, number>();
+transport.onMessage((from, m) => {
+  const p = m.payload as any;
+  switch (m.type) {
+    case "chat":
+      addChat(from, p.text);
+      break;
+    case "ping":
+      transport.send(from, { type: "pong", payload: p });
+      break;
+    case "pong": {
+      const t0 = pings.get(p.n);
+      if (t0 != null) $("rtt").textContent = `${(performance.now() - t0).toFixed(1)} ms`;
+      break;
+    }
+    case "big":
+      transport.send(from, { type: "big-ack", payload: { len: p.data.length, ok: p.data === makeBig(p.data.length) } });
+      log(`ricevuto messaggio grande: ${(p.data.length / 1024).toFixed(0)} KB`);
+      break;
+    case "big-ack":
+      log(`l'altro ha ricevuto ${(p.len / 1024).toFixed(0)} KB, integrità ${p.ok ? "OK" : "ERRATA"}`);
+      break;
+  }
+});
+
+const makeBig = (n: number) => {
+  let s = "";
+  const chunk = "Sol Ring;Arcane Signet;Command Tower;";
+  while (s.length < n) s += chunk;
+  return s.slice(0, n);
+};
+
+$("chat-form").onsubmit = (e) => {
+  e.preventDefault();
+  const input = $<HTMLInputElement>("chat-input");
+  if (!input.value) return;
+  transport.broadcast({ type: "chat", payload: { text: input.value } });
+  addChat("io", input.value);
+  input.value = "";
+};
+$("btn-ping").onclick = () => {
+  const n = ++pingN;
+  pings.set(n, performance.now());
+  transport.broadcast({ type: "ping", payload: { n } });
+};
+$("btn-big").onclick = () => {
+  transport.broadcast({ type: "big", payload: { data: makeBig(300 * 1024) } });
+  log("inviati 300 KB (simula uno snapshot del tavolo)");
+};
+$("btn-new").onclick = () => show("home");
+
+const refreshDiag = async () => {
+  const d = await transport.diagnostics();
+  $("diag").textContent = d.length
+    ? d
+        .map(
+          (x) =>
+            `peer ${x.peerId}\n ICE: ${x.iceState} · canale: ${x.channelState}\n` +
+            ` coppia: ${x.selectedPair ?? "—"}\n` +
+            ` candidati locali: host ${x.localCandidates.host}, mDNS ${x.localCandidates.mdns}\n` +
+            ` candidati remoti: host ${x.remoteCandidates.host}, mDNS ${x.remoteCandidates.mdns}\n` +
+            x.localCandidates.sample.map((s) => "  L " + s).join("\n")
+        )
+        .join("\n\n")
+    : "nessuna connessione";
+};
+$("btn-diag").onclick = refreshDiag;
+
+$("env").textContent =
+  `online: ${navigator.onLine ? "sì" : "no"} · contesto sicuro: ${isSecureContext ? "sì" : "no"} · ` +
+  `camera API: ${"mediaDevices" in navigator ? "sì" : "no"} · ` +
+  `CompressionStream: ${"CompressionStream" in window ? "sì" : "no"}`;
+
+show("home");
+
+// ---------- PWA ----------
+const pwaEl = $("pwa");
+const standalone = matchMedia("(display-mode: standalone)").matches || (navigator as any).standalone === true;
+if ("serviceWorker" in navigator && isSecureContext) {
+  navigator.serviceWorker
+    .register("./sw.js")
+    .then(() => navigator.serviceWorker.ready)
+    .then(() => {
+      pwaEl.textContent = standalone
+        ? "App installata · disponibile offline ✓"
+        : "Salvata per l'uso offline ✓ · Condividi → Aggiungi alla schermata Home";
+    })
+    .catch((e) => (pwaEl.textContent = "Service worker non registrato: " + e.message));
+} else {
+  pwaEl.textContent = "Modalità offline non disponibile qui (serve HTTPS)";
+}

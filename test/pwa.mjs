@@ -1,0 +1,14 @@
+import { chromium } from "playwright-core";
+import { spawn } from "node:child_process";
+const srv = spawn("python3", ["-m", "http.server", "8765", "-d", "docs"], { stdio: "ignore" });
+await new Promise(r => setTimeout(r, 800));
+const b = await chromium.launch({ executablePath: "/usr/bin/google-chrome", args: ["--no-sandbox"] });
+const p = await (await b.newContext()).newPage();
+await p.goto("http://localhost:8765/");
+await p.evaluate(() => navigator.serviceWorker.ready);
+await p.waitForTimeout(500);
+console.log("1° caricamento:", await p.textContent("#pwa"));
+srv.kill(); await new Promise(r => setTimeout(r, 500));
+await p.reload();
+console.log("dopo aver spento il server:", await p.textContent("h1"), "| manifest:", (await p.evaluate(() => fetch("manifest.webmanifest").then(r => r.json()))).short_name);
+await b.close();

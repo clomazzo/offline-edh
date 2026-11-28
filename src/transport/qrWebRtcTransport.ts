@@ -1,0 +1,353 @@
+// Transport WebRTC senza server: nessuno STUN/TURN, nessun signaling server.
+// Offerta e risposta si scambiano a mano (QR code o copia/incolla).
+// Funziona tra dispositivi sulla stessa rete locale (es. hotspot) anche senza internet.
+//
+// Implementa la stessa interfaccia SyncTransport di @vescofire/peersync,
+// quindi in Maginet sostituisce createPeerJsTransport senza toccare il resto.
+
+import { decodeSignal, encodeSignal, slimSdp } from "./signalCodec";
+
+// --- Tipi compatibili con @vescofire/peersync (copiati per non dipendere dal pacchetto) ---
+export type SyncPeerId = string;
+export type SyncEnvelope = { type: string; payload?: unknown; [k: string]: unknown };
+
+export interface SyncTransport {
+  start(localPeerId?: SyncPeerId): Promise<void>;
+  stop(): Promise<void>;
+  connect(peerId: SyncPeerId): Promise<void>;
+  disconnect(peerId?: SyncPeerId): Promise<void> | void;
+  peers(): SyncPeerId[];
+  localPeerId(): SyncPeerId | null;
+  send(peerId: SyncPeerId, message: SyncEnvelope): void;
+  broadcast(message: SyncEnvelope): void;
+  onMessage(cb: (fromPeerId: SyncPeerId, message: SyncEnvelope) => void): () => void;
+  onConnectionOpen?(cb: (peerId: SyncPeerId) => void): () => void;
+  onConnectionClose?(cb: (peerId: SyncPeerId) => void): () => void;
+}
+
+export interface CandidateSummary {
+  host: number;
+  mdns: number;
+  srflx: number;
+  relay: number;
+  sample: string[];
+}
+
+export interface ConnectionDiagnostics {
+  peerId: string;
+  iceState: RTCIceConnectionState;
+  channelState: RTCDataChannelState | "none";
+  localCandidates: CandidateSummary;
+  remoteCandidates: CandidateSummary;
+  selectedPair?: string;
+}
+
+export interface QrTransportOptions {
+  /** Timeout raccolta candidati ICE (ms). In LAN di solito < 1s. */
+  iceGatheringTimeoutMs?: number;
+  onError?: (e: Error) => void;
+  log?: (msg: string) => void;
+}
+
+export type QrWebRtcTransport = SyncTransport & {
+  /** HOST: genera il codice d'invito (da mostrare come QR). */
+  createInvite(): Promise<{ inviteId: string; code: string }>;
+  /** GUEST: legge il codice d'invito e restituisce il codice di risposta (da mostrare come QR). */
+  acceptInvite(offerCode: string): Promise<string>;
+  /** HOST: legge il codice di risposta e completa la connessione. */
+  completeInvite(answerCode: string): Promise<void>;
+  cancelInvite(inviteId: string): void;
+  diagnostics(): Promise<ConnectionDiagnostics[]>;
+};
+
+// Messaggi grandi (snapshot del tavolo) vengono spezzati: Safari ha limiti bassi sul DataChannel.
+const CHUNK_SIZE = 16 * 1024;
+
+type Link = {
+  peerId: string;
+  pc: RTCPeerConnection;
+  channel: RTCDataChannel | null;
+  open: boolean;
+  inbox: Map<string, { parts: string[]; got: number }>;
+};
+
+const randomId = (len = 10) => {
+  const a = new Uint8Array(len);
+  crypto.getRandomValues(a);
+  return Array.from(a, (b) => "abcdefghijkmnpqrstuvwxyz23456789"[b % 32]).join("");
+};
+
+const summarizeCandidates = (sdp: string | undefined): CandidateSummary => {
+  const s: CandidateSummary = { host: 0, mdns: 0, srflx: 0, relay: 0, sample: [] };
+  if (!sdp) return s;
+  for (const line of sdp.split(/\r?\n/)) {
+    if (!line.startsWith("a=candidate")) continue;
+    const parts = line.split(" ");
+    const addr = parts[4] ?? "";
+    const type = parts[parts.indexOf("typ") + 1];
+    if (type === "host") {
+      if (addr.endsWith(".local")) s.mdns++;
+      else s.host++;
+    } else if (type === "srflx") s.srflx++;
+    else if (type === "relay") s.relay++;
+    if (s.sample.length < 4) s.sample.push(`${parts[2]?.toLowerCase()} ${addr}:${parts[5]} ${type}`);
+  }
+  return s;
+};
+
+export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtcTransport => {
+  const gatherTimeout = opts.iceGatheringTimeoutMs ?? 4000;
+  const log = opts.log ?? (() => {});
+  const reportError = (e: unknown) => opts.onError?.(e instanceof Error ? e : new Error(String(e)));
+
+  let localId: string | null = null;
+  const links = new Map<string, Link>(); // peerId -> link (connessioni stabilite o in corso)
+  const pendingInvites = new Map<string, RTCPeerConnection>(); // inviteId -> pc host in attesa
+  const msgCbs = new Set<(from: string, m: SyncEnvelope) => void>();
+  const openCbs = new Set<(peerId: string) => void>();
+  const closeCbs = new Set<(peerId: string) => void>();
+
+  const newPc = () => new RTCPeerConnection({ iceServers: [] });
+
+  const waitForIce = (pc: RTCPeerConnection) =>
+    new Promise<void>((resolve) => {
+      if (pc.iceGatheringState === "complete") return resolve();
+      const t = setTimeout(done, gatherTimeout);
+      function done() {
+        clearTimeout(t);
+        pc.removeEventListener("icegatheringstatechange", check);
+        resolve();
+      }
+      function check() {
+        if (pc.iceGatheringState === "complete") done();
+      }
+      pc.addEventListener("icegatheringstatechange", check);
+    });
+
+  const closeLink = (peerId: string) => {
+    const link = links.get(peerId);
+    if (!link) return;
+    links.delete(peerId);
+    try {
+      link.channel?.close();
+      link.pc.close();
+    } catch {
+      /* ignore */
+    }
+    if (link.open) closeCbs.forEach((cb) => cb(peerId));
+    log(`connessione chiusa con ${peerId}`);
+  };
+
+  const handleFrame = (link: Link, raw: string) => {
+    let data: any;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (data && data.__chunk) {
+      const { id, i, n, d } = data.__chunk as { id: string; i: number; n: number; d: string };
+      let entry = link.inbox.get(id);
+      if (!entry) link.inbox.set(id, (entry = { parts: new Array(n), got: 0 }));
+      if (entry.parts[i] === undefined) {
+        entry.parts[i] = d;
+        entry.got++;
+      }
+      if (entry.got === n) {
+        link.inbox.delete(id);
+        handleFrame(link, entry.parts.join(""));
+      }
+      return;
+    }
+    msgCbs.forEach((cb) => cb(link.peerId, data as SyncEnvelope));
+  };
+
+  const wireChannel = (link: Link, ch: RTCDataChannel) => {
+    link.channel = ch;
+    ch.onopen = () => {
+      link.open = true;
+      log(`canale aperto con ${link.peerId}`);
+      openCbs.forEach((cb) => cb(link.peerId));
+    };
+    ch.onclose = () => closeLink(link.peerId);
+    ch.onerror = (e) => reportError((e as any).error ?? new Error("Errore DataChannel"));
+    ch.onmessage = (ev) => handleFrame(link, typeof ev.data === "string" ? ev.data : "");
+  };
+
+  const watchPc = (link: Link) => {
+    link.pc.oniceconnectionstatechange = () => {
+      const s = link.pc.iceConnectionState;
+      log(`ICE ${link.peerId}: ${s}`);
+      if (s === "failed" || s === "closed") closeLink(link.peerId);
+    };
+  };
+
+  const sendRaw = (link: Link, message: SyncEnvelope) => {
+    if (!link.open || !link.channel || link.channel.readyState !== "open") return;
+    const text = JSON.stringify(message);
+    if (text.length <= CHUNK_SIZE) {
+      link.channel.send(text);
+      return;
+    }
+    const id = randomId(8);
+    const n = Math.ceil(text.length / CHUNK_SIZE);
+    for (let i = 0; i < n; i++) {
+      link.channel.send(
+        JSON.stringify({ __chunk: { id, i, n, d: text.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE) } })
+      );
+    }
+  };
+
+  const requireStarted = () => {
+    if (!localId) throw new Error("Transport non avviato: chiama start()");
+    return localId;
+  };
+
+  return {
+    async start(id) {
+      localId = id ?? localId ?? randomId();
+    },
+
+    async stop() {
+      Array.from(links.keys()).forEach(closeLink);
+      pendingInvites.forEach((pc) => pc.close());
+      pendingInvites.clear();
+    },
+
+    // Con il signaling manuale non si può "chiamare" un peer per id:
+    // la connessione nasce solo da invito + risposta.
+    async connect(peerId) {
+      if (links.get(peerId)?.open) return;
+      log(`connect(${peerId}) ignorato: serve lo scambio QR`);
+    },
+
+    disconnect(peerId) {
+      if (peerId) closeLink(peerId);
+      else Array.from(links.keys()).forEach(closeLink);
+    },
+
+    peers: () => Array.from(links.values()).filter((l) => l.open).map((l) => l.peerId),
+    localPeerId: () => localId,
+
+    send(peerId, message) {
+      const link = links.get(peerId);
+      if (link) sendRaw(link, message);
+    },
+
+    broadcast(message) {
+      links.forEach((l) => sendRaw(l, message));
+    },
+
+    onMessage(cb) {
+      msgCbs.add(cb);
+      return () => msgCbs.delete(cb);
+    },
+    onConnectionOpen(cb) {
+      openCbs.add(cb);
+      return () => openCbs.delete(cb);
+    },
+    onConnectionClose(cb) {
+      closeCbs.add(cb);
+      return () => closeCbs.delete(cb);
+    },
+
+    async createInvite() {
+      const me = requireStarted();
+      const inviteId = randomId(6);
+      const pc = newPc();
+      // il canale va creato prima dell'offerta, così l'SDP include la sezione data
+      const ch = pc.createDataChannel("sync", { ordered: true });
+      (pc as any).__channel = ch;
+      await pc.setLocalDescription(await pc.createOffer());
+      await waitForIce(pc);
+      pendingInvites.set(inviteId, pc);
+      const code = await encodeSignal({
+        v: 1,
+        kind: "offer",
+        peerId: me,
+        inviteId,
+        sdp: slimSdp(pc.localDescription!.sdp),
+      });
+      log(`invito ${inviteId} creato (${code.length} caratteri)`);
+      return { inviteId, code };
+    },
+
+    async acceptInvite(offerCode) {
+      const me = requireStarted();
+      const offer = await decodeSignal(offerCode);
+      if (offer.kind !== "offer") throw new Error("Questo è un codice di risposta, non un invito");
+      if (offer.peerId === me) throw new Error("Hai scansionato il tuo stesso invito");
+      closeLink(offer.peerId);
+
+      const pc = newPc();
+      const link: Link = { peerId: offer.peerId, pc, channel: null, open: false, inbox: new Map() };
+      links.set(offer.peerId, link);
+      watchPc(link);
+      pc.ondatachannel = (ev) => wireChannel(link, ev.channel);
+
+      await pc.setRemoteDescription({ type: "offer", sdp: offer.sdp });
+      await pc.setLocalDescription(await pc.createAnswer());
+      await waitForIce(pc);
+      const code = await encodeSignal({
+        v: 1,
+        kind: "answer",
+        peerId: me,
+        inviteId: offer.inviteId,
+        sdp: slimSdp(pc.localDescription!.sdp),
+      });
+      log(`risposta per ${offer.peerId} pronta (${code.length} caratteri)`);
+      return code;
+    },
+
+    async completeInvite(answerCode) {
+      const answer = await decodeSignal(answerCode);
+      if (answer.kind !== "answer") throw new Error("Questo è un invito, non una risposta");
+      const pc = pendingInvites.get(answer.inviteId);
+      if (!pc) throw new Error("Invito scaduto o già usato: generane uno nuovo");
+      pendingInvites.delete(answer.inviteId);
+      closeLink(answer.peerId);
+
+      const link: Link = { peerId: answer.peerId, pc, channel: null, open: false, inbox: new Map() };
+      links.set(answer.peerId, link);
+      watchPc(link);
+      wireChannel(link, (pc as any).__channel as RTCDataChannel);
+      await pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+    },
+
+    cancelInvite(inviteId) {
+      pendingInvites.get(inviteId)?.close();
+      pendingInvites.delete(inviteId);
+    },
+
+    async diagnostics() {
+      const out: ConnectionDiagnostics[] = [];
+      for (const link of links.values()) {
+        let selectedPair: string | undefined;
+        try {
+          const stats = await link.pc.getStats();
+          const byId = new Map<string, any>();
+          stats.forEach((r: any) => byId.set(r.id, r));
+          stats.forEach((r: any) => {
+            if (r.type === "candidate-pair" && (r.nominated || r.selected) && r.state === "succeeded") {
+              const l = byId.get(r.localCandidateId);
+              const rm = byId.get(r.remoteCandidateId);
+              const fmt = (c: any) => `${c?.address ?? c?.ip ?? "?"}:${c?.port ?? "?"} (${c?.candidateType})`;
+              selectedPair = `${fmt(l)} ⇄ ${fmt(rm)}${r.currentRoundTripTime != null ? `, RTT ${Math.round(r.currentRoundTripTime * 1000)}ms` : ""}`;
+            }
+          });
+        } catch {
+          /* getStats non disponibile */
+        }
+        out.push({
+          peerId: link.peerId,
+          iceState: link.pc.iceConnectionState,
+          channelState: link.channel?.readyState ?? "none",
+          localCandidates: summarizeCandidates(link.pc.localDescription?.sdp),
+          remoteCandidates: summarizeCandidates(link.pc.remoteDescription?.sdp),
+          selectedPair,
+        });
+      }
+      return out;
+    },
+  };
+};

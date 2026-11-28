@@ -1,0 +1,19 @@
+{
+  "name": "offline-edh",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "jsqr": "^1.4.0",
+    "playwright-core": "^1.65.1",
+    "qrcode-generator": "^2.0.4",
+    "typescript": "^7.0.2"
+  }
+}
