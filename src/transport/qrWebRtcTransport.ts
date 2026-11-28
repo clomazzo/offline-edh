@@ -114,6 +114,69 @@ const summarizeCandidates = (sdp: string | undefined): CandidateSummary => {
   return s;
 };
 
+// --- Sblocco dell'interfaccia hotspot su Safari ---------------------------------
+// WebKit (LibWebRTCNetworkManager::networksChanged) passa a WebRTC solo:
+//   1. l'interfaccia della rotta predefinita (sull'iPad che fa hotspot: la rete dati)
+//   2. le interfacce "usate" dalla pagina: una connessione TCP WebRTC andata a buon
+//      fine segnala la sua interfaccia (NetworkRTCTCPSocketCocoa -> SignalUsedInterface).
+// L'interfaccia dell'hotspot (bridge, 172.20.10.1) non è mai la rotta predefinita,
+// quindi la "sblocchiamo" aprendo una connessione TCP verso l'altro dispositivo:
+// lo usiamo come finto server TURN su una porta TCP che gli iPad tengono aperta
+// (62078, sincronizzazione Wi‑Fi). Il TURN fallisce, ma l'interfaccia resta abilitata
+// per tutta la vita della pagina.
+const PROBE_PORTS = [62078];
+
+const isPrivateV4 = (ip: string) =>
+  /^10\./.test(ip) || /^192\.168\./.test(ip) || /^172\.(1[6-9]|2\d|3[01])\./.test(ip);
+
+const subnet24 = (ip: string) => ip.split(".").slice(0, 3).join(".");
+
+export const unlockInterfacesToward = async (targets: string[], log: (m: string) => void, timeoutMs = 3500) => {
+  const ips = Array.from(new Set(targets.filter(isPrivateV4)));
+  if (!ips.length) return;
+  const wanted = new Set(ips.map(subnet24));
+  let pc: RTCPeerConnection;
+  try {
+    pc = new RTCPeerConnection({
+      iceServers: [
+        {
+          urls: ips.flatMap((ip) => PROBE_PORTS.map((p) => `turn:${ip}:${p}?transport=tcp`)),
+          username: "probe",
+          credential: "probe",
+        },
+      ],
+    });
+  } catch (e: any) {
+    log("sblocco interfaccia non disponibile: " + e.message);
+    return;
+  }
+  const seen: string[] = [];
+  const done = new Promise<boolean>((resolve) => {
+    const t = setTimeout(() => resolve(false), timeoutMs);
+    pc.onicecandidate = (ev) => {
+      const c = ev.candidate?.candidate;
+      if (!c) return;
+      const addr = c.split(" ")[4] ?? "";
+      if (/^\d+\.\d+\.\d+\.\d+$/.test(addr)) {
+        seen.push(addr);
+        if (wanted.has(subnet24(addr))) {
+          clearTimeout(t);
+          resolve(true);
+        }
+      }
+    };
+  });
+  pc.createDataChannel("probe");
+  await pc.setLocalDescription(await pc.createOffer());
+  const ok = await done;
+  pc.close();
+  log(
+    ok
+      ? `interfaccia verso ${ips.join(", ")} disponibile ✓`
+      : `interfaccia verso ${ips.join(", ")} NON sbloccata (visti: ${Array.from(new Set(seen)).join(", ") || "nessuno"})`
+  );
+};
+
 export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtcTransport => {
   const gatherTimeout = opts.iceGatheringTimeoutMs ?? 4000;
   const log = opts.log ?? (() => {});
@@ -302,6 +365,12 @@ export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtc
       if (offer.peerId === me) throw new Error("Hai scansionato il tuo stesso invito");
       closeLink(offer.peerId);
 
+      // Se l'altro è su una rete locale, assicuriamoci che Safari ci dia l'interfaccia giusta
+      // (necessario quando QUESTO dispositivo è quello che fa da hotspot).
+      await unlockInterfacesToward(ipv4s(offer.sdp), log).catch((e) =>
+        log("sblocco interfaccia fallito: " + (e?.message ?? e))
+      );
+
       const pc = newPc();
       const link: Link = { peerId: offer.peerId, pc, channel: null, open: false, inbox: new Map() };
       links.set(offer.peerId, link);
@@ -340,7 +409,10 @@ export const createQrWebRtcTransport = (opts: QrTransportOptions = {}): QrWebRtc
       await pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
       log(`risposta ricevuta · ospite: ${fmtCands(summarizeCandidates(answer.sdp))}`);
       const warnH = sameNetworkWarning(pc.localDescription?.sdp, answer.sdp);
-      if (warnH) log(warnH);
+      if (warnH) {
+        log(warnH);
+        log("💡 Se QUESTO iPad fa da hotspot: torna indietro e tocca «Unisciti» (l'altro iPad tocca «Ospita»).");
+      }
     },
 
     cancelInvite(inviteId) {
