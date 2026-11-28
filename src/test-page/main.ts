@@ -45,12 +45,19 @@ let camStream: MediaStream | null = null;
 const acquireCam = async () => {
   if (camStream?.getTracks().some((t) => t.readyState === "live")) return camStream;
   camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+  camStream.getTracks().forEach((t) => (t.onended = () => { log("camera interrotta dal sistema"); updateCamStatus(); }));
   log("camera attiva");
+  updateCamStatus();
   return camStream;
 };
 const releaseCam = () => {
   camStream?.getTracks().forEach((t) => t.stop());
   camStream = null;
+  updateCamStatus();
+};
+const updateCamStatus = () => {
+  const el = document.getElementById("cam-status");
+  if (el) el.textContent = camStream?.getTracks().some((t) => t.readyState === "live") ? "accesa" : "spenta";
 };
 
 const decodeImageData = (img: ImageData) =>
@@ -223,7 +230,9 @@ const addChat = (who: string, text: string) => {
 
 transport.onConnectionOpen!((peer) => {
   stopScan?.();
-  releaseCam();
+  // NON spegnere la camera: quando la pagina smette di catturare, Safari può
+  // riattivare il filtro sugli indirizzi ICE e la connessione cade dopo pochi secondi.
+  updateCamStatus();
   show("game");
   $("peer").textContent = peer;
   log("CONNESSO a " + peer);
@@ -286,6 +295,10 @@ $("btn-big").onclick = () => {
   log("inviati 300 KB (simula uno snapshot del tavolo)");
 };
 $("btn-new").onclick = () => show("home");
+$("btn-cam-off").onclick = () => {
+  releaseCam();
+  log("camera spenta a mano (test): se la connessione cade entro ~10 s, la causa è questa");
+};
 
 const refreshDiag = async () => {
   const d = await transport.diagnostics();
