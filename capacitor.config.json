@@ -1,0 +1,6 @@
+{
+  "appId": "io.github.clomazzo.edhoffline",
+  "appName": "EDH Offline",
+  "webDir": "native-dist",
+  "ios": { "contentInset": "never" }
+}

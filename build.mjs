@@ -60,3 +60,23 @@ mkdirSync("dist", { recursive: true });
 writeFileSync("dist/test-connessione-offline.html", html);
 
 console.log(`docs/ pronta · ${BUILD} · sw ${version} · index ${(html.length / 1024).toFixed(1)} KB`);
+
+// ---------- Pagina di test dell'app nativa (Capacitor) -> native-dist/ ----------
+{
+  const r = await build({
+    entryPoints: ["src/native-page/main.ts"],
+    bundle: true,
+    format: "esm",
+    target: "safari16",
+    minify: true,
+    write: false,
+  });
+  const njs = r.outputFiles[0].text.replace(/<\/script/gi, "<\\/script");
+  const nraw = readFileSync("src/native-page/index.html", "utf8").replace("/*BUNDLE*/", () => njs);
+  const nhash = createHash("sha256").update(nraw).digest("hex").slice(0, 7);
+  const nhtml = nraw.replace("__BUILD__", `v${stamp} · ${nhash}`);
+  mkdirSync("native-dist", { recursive: true });
+  writeFileSync("native-dist/index.html", nhtml);
+  console.log(`native-dist/ pronta · v${stamp} · ${nhash} · ${(nhtml.length / 1024).toFixed(1)} KB`);
+}
+

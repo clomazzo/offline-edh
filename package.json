@@ -10,10 +10,15 @@
   "author": "",
   "license": "ISC",
   "devDependencies": {
+    "@capacitor/cli": "^8.6.3",
     "esbuild": "^0.28.2",
     "jsqr": "^1.4.0",
     "playwright-core": "^1.65.1",
     "qrcode-generator": "^2.0.4",
     "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "@capacitor/core": "^8.6.3",
+    "@capacitor/ios": "^8.6.3"
   }
 }

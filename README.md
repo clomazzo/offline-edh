@@ -10,3 +10,24 @@ Test offline PWA: `node test/pwa.mjs`
 Test e2e (Chrome): `NOMDNS=1 ONLINE=1 node test/e2e.mjs`
 
 Integrazione in Maginet: in `src/sync/react/peerStore.ts` sostituire `createPeerJsTransport(...)` con `createQrWebRtcTransport(...)` e aggiungere in SetupScreen il flusso invito/risposta.
+
+
+## App nativa iOS (Multipeer Connectivity) — funziona anche in aereo
+
+Cartelle: `ios/` (progetto Xcode generato da Capacitor 8), plugin Swift in `ios/App/App/MultipeerPlugin.swift`,
+transport JS in `src/transport/multipeerTransport.ts`, pagina di test in `src/native-page/` → `native-dist/`.
+
+Sul Mac (serve Xcode, Apple ID gratuito va bene):
+
+```bash
+git pull
+npm install
+node build.mjs          # rigenera docs/ e native-dist/
+npx cap sync ios        # copia native-dist/ nel progetto iOS
+npx cap open ios        # apre Xcode
+```
+
+In Xcode: target **App** → *Signing & Capabilities* → Team = il tuo Apple ID (Personal Team),
+se serve cambia il Bundle Identifier in qualcosa di unico. Collega l'iPad/iPhone, sceglilo in alto e premi ▶︎.
+Sul dispositivo, la prima volta: Impostazioni → Generali → VPN e gestione dispositivi → autorizza lo sviluppatore.
+Alla prima apertura iOS chiede il permesso "Rete locale": va concesso.

@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>EDH Offline · test nativo</title>
+<style>
+  :root { color-scheme: dark; --bg:#14161a; --card:#1e2128; --fg:#e8e8ea; --mut:#9097a3; --acc:#d4a24c; --line:#2d313a; --ok:#6fcf7f; }
+  * { box-sizing: border-box; }
+  body { margin:0; font: 16px/1.45 -apple-system, system-ui, sans-serif; background:var(--bg); color:var(--fg);
+         padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
+  main { max-width: 620px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 17px; margin: 0 0 8px; }
+  .muted { color: var(--mut); font-size: 13px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin:14px 0; }
+  .btn { appearance:none; border:0; border-radius:10px; padding:12px 16px; font:inherit; font-weight:600; background:var(--acc); color:#1a1408; }
+  .btn.secondary { background:transparent; color:var(--fg); border:1px solid var(--line); }
+  .btn.small { padding:6px 10px; font-size:14px; }
+  .btn:disabled { opacity:.4; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; margin:10px 0; align-items:center; }
+  input[type=text] { flex:1; min-width:0; font:inherit; padding:10px; border-radius:10px; border:1px solid var(--line); background:var(--bg); color:var(--fg); }
+  ul { list-style:none; margin:0; padding:0; }
+  li { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 0; border-bottom:1px solid var(--line); }
+  li:last-child { border-bottom:0; }
+  .state { font-size:13px; color:var(--mut); }
+  .state.connected { color:var(--ok); font-weight:600; }
+  #chat { height:140px; overflow:auto; background:var(--bg); border-radius:10px; padding:8px; font-size:14px; }
+  pre { white-space:pre-wrap; word-break:break-all; font-size:12px; background:var(--bg); border-radius:10px; padding:10px; margin:0; max-height:280px; overflow:auto; }
+  .ver { font-size:13px; font-weight:600; color:#1a1408; background:var(--acc); border-radius:6px; padding:2px 7px; vertical-align:middle; }
+</style>
+</head>
+<body>
+<main>
+  <h1>EDH Offline · test nativo <span class="ver">__BUILD__</span></h1>
+  <div class="muted">Multipeer Connectivity: funziona anche in modalità aereo, con il Wi‑Fi acceso. Niente QR, niente hotspot.</div>
+
+  <section>
+    <h2>1 · Avvia su entrambi i dispositivi</h2>
+    <div class="row">
+      <input type="text" id="name" placeholder="Il tuo nome" maxlength="30">
+      <button class="btn" id="btn-start">Avvia</button>
+    </div>
+    <div class="muted" id="me"></div>
+  </section>
+
+  <section>
+    <h2>2 · Giocatori vicini</h2>
+    <div class="muted" style="margin-bottom:6px">Si collegano da soli. Se resta su "trovato", tocca Collega.</div>
+    <ul id="peers"><li class="muted">nessuno per ora</li></ul>
+  </section>
+
+  <section>
+    <h2>3 · Prova</h2>
+    <div id="chat"></div>
+    <form id="chat-form" class="row">
+      <input type="text" id="chat-input" placeholder="Scrivi un messaggio…">
+      <button class="btn small">Invia</button>
+    </form>
+    <div class="row">
+      <button class="btn secondary small" id="btn-ping">Ping</button>
+      <span class="muted">latenza: <b id="rtt">—</b></span>
+      <button class="btn secondary small" id="btn-big">Invia 300 KB</button>
+    </div>
+  </section>
+
+  <section>
+    <div class="row" style="margin-top:0"><h2 style="flex:1;margin:0">Log</h2><button class="btn secondary small" id="btn-copy-log">Copia log</button></div>
+    <pre id="log"></pre>
+  </section>
+</main>
+<script type="module">/*BUNDLE*/</script>
+</body>
+</html>
