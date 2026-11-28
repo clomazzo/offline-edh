@@ -16,7 +16,14 @@ const res = await build({
   write: false,
 });
 const js = res.outputFiles[0].text.replace(/<\/script/gi, "<\\/script");
-const html = readFileSync("src/test-page/index.html", "utf8").replace("/*BUNDLE*/", () => js);
+const rawHtml = readFileSync("src/test-page/index.html", "utf8").replace("/*BUNDLE*/", () => js);
+// Versione mostrata nella pagina: data/ora di build + hash del contenuto
+const pad = (n) => String(n).padStart(2, "0");
+const now = new Date(new Date().toLocaleString("en-US", { timeZone: "Europe/Rome" }));
+const stamp = `${pad(now.getDate())}/${pad(now.getMonth() + 1)} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+const contentHash = createHash("sha256").update(rawHtml).digest("hex").slice(0, 7);
+const BUILD = `v${stamp} · ${contentHash}`;
+const html = rawHtml.replace("__BUILD__", BUILD);
 writeFileSync(`${OUT}/index.html`, html);
 
 const icons = readdirSync("assets").filter((f) => f.endsWith(".png"));
@@ -52,4 +59,4 @@ writeFileSync(`${OUT}/.nojekyll`, "");
 mkdirSync("dist", { recursive: true });
 writeFileSync("dist/test-connessione-offline.html", html);
 
-console.log(`docs/ pronta · versione ${version} · index ${(html.length / 1024).toFixed(1)} KB`);
+console.log(`docs/ pronta · ${BUILD} · sw ${version} · index ${(html.length / 1024).toFixed(1)} KB`);

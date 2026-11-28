@@ -310,6 +310,15 @@ show("home");
 const pwaEl = $("pwa");
 const standalone = matchMedia("(display-mode: standalone)").matches || (navigator as any).standalone === true;
 if ("serviceWorker" in navigator && isSecureContext) {
+  // Quando una versione nuova del service worker prende il controllo,
+  // ricarica una volta: così si vede subito l'ultima versione.
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloading = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadController || reloading) return;
+    reloading = true;
+    location.reload();
+  });
   navigator.serviceWorker
     .register("./sw.js")
     .then(() => navigator.serviceWorker.ready)
